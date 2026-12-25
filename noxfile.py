@@ -11,6 +11,7 @@ import nox
 
 DIR = Path(__file__).parent.resolve()
 
+nox.options.default_venv_backend = "uv"
 nox.options.sessions = ["lint", "tests"]
 
 
@@ -31,6 +32,13 @@ def tests(session: nox.Session) -> None:
     session.run("pytest", *session.posargs)
 
 
+@nox.session
+def bayesian(session: nox.Session) -> None:
+    """Run Bayesian integration tests with PyMC."""
+    session.install(".[test,bayesian]")
+    session.run("pytest", "tests/forecast/test_bayesian.py", *session.posargs)
+
+
 @nox.session(reuse_venv=True)
 def docs(session: nox.Session) -> None:
     """Build the docs. Pass "--serve" to serve. Pass "-b linkcheck" to check links."""
@@ -44,7 +52,7 @@ def docs(session: nox.Session) -> None:
 
     extra_installs = ["sphinx-autobuild"] if args.serve else []
 
-    session.install("-e.[docs]", *extra_installs)
+    session.install("-e.[docs,bayesian]", *extra_installs)
     session.chdir("docs")
 
     if args.builder == "linkcheck":
