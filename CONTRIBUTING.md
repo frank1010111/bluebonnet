@@ -67,17 +67,17 @@ Ready to contribute? Here's how to set up `bluebonnet` for local development.
 4. When you're done making changes, check that your changes conform to any code
    formatting requirements and pass any tests.
 
-To do this, if you have pipx, run
+Nox uses uv to create environments and install dependencies. The default
+sessions run lint and regular tests.
 
 ```console
-pipx run nox
+uvx nox
 ```
 
-else, run
+The Bayesian session runs PyMC integration tests separately.
 
 ```console
-pip install nox
-nox
+uvx --python 3.13 nox -s bayesian
 ```
 
 5. Commit your changes and open a pull request.
