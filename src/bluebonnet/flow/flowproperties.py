@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from numpy import ndarray
 from scipy.integrate import cumulative_trapezoid
-from scipy.interpolate import LinearNDInterpolator, interp1d
+from scipy.interpolate import interp1d
 
 
 class FlowProperties:
@@ -461,47 +461,120 @@ def pseudopressure_threephase(pressure: ndarray, So: ndarray, pvt: dict, kr: dic
 
 
 class FlowPropertiesMultiPhase(FlowProperties):
-    """
-    Flow properties for a multiphase system.
+    """Pressure-dependent fluid properties for oil, gas, and water flow.
 
-    This is used to translate from scaled pseudopressure and saturations to diffusivity
-    and to capture the effect of expansion
+    The black-oil model tracks three surface components. Gas can travel
+    dissolved in the oil phase, and oil can travel in the gas phase.
+    The solution ratios depend on pressure alone. Use a table appropriate
+    for the full pressure range of the simulation.
 
     Parameters
     ----------
-    df : Mapping
-        has columns for pseudopressure, alpha, So, Sg, Sw
+    df : Mapping[str, ndarray] or pandas.DataFrame
+        PVT table with one row per pressure and the following columns.
 
-        * `pseudopressure`: pseudopressure scaled from 0 for frac face, 1 for initial\
-            reservoir conditions
-        * `alpha`: hydraulic diffusivity (needn't be scaled)
-        * `So`: oil saturation
-        * `Sg`: gas saturation
-        * `Sw`: water saturation
-    fvf_scale: dict
-        includes Bo,Bg,Bw at initial conditions divided by FVF at the frac face
+        * ``pressure`` contains at least two strictly increasing pressures.
+        * ``Bo``, ``Bg``, and ``Bw`` are formation volume factors for oil, gas,
+          and water (reservoir volume per unit surface volume).
+        * ``mu_o``, ``mu_g``, and ``mu_w`` are phase viscosities in a common unit.
+        * ``Rs`` is the surface volume of dissolved gas per surface volume of oil.
+        * ``Rv`` is the surface volume of vaporized oil per surface volume of gas.
+
+        Supply zeros for an absent solution term. Use consistent volume
+        units throughout. For example, divide ``Rs`` in scf/STB by 5.61458
+        when all surface volumes are expressed in cubic feet.
+    relperm : RelPermParams
+        Brooks-Corey exponents, critical saturations, and endpoint relative
+        permeabilities used to calculate phase mobilities.
+    reference_densities : Mapping[str, float]
+        Standard-condition mass per surface volume of oil (``rho_o0``),
+        gas (``rho_g0``), and water (``rho_w0``). The reservoir uses these
+        densities to convert component inventories to total mass.
     """
 
-    def __init__(self, df: Mapping[str, ndarray]):
-        """Wrap table of pressure-dependent flow properties.
+    def __init__(
+        self,
+        df: Mapping[str, ndarray],
+        relperm: RelPermParams,
+        reference_densities: Mapping[str, float],
+    ):
+        """Build a linear interpolator for all eight pressure-dependent properties.
 
-        Args:
-            df (Mapping[str, ndarray]): table, including pseudopressure, So, Sg, Sw
+        Outside the tabulated interval, the interpolator holds the nearest
+        endpoint value during nonlinear solver iterations.
 
         Raises
         ------
-            ValueError: Table columns are missing
+        KeyError
+            A required PVT column or standard density is missing.
+        ValueError
+            The pressure axis is invalid, the columns have different lengths,
+            or any input value is nonfinite. Volume factors, viscosities, and
+            densities must be positive and solution ratios must be nonnegative.
         """
-        need_cols = {"pseudopressure", "alpha", "So", "Sg", "Sw"}
-        if need_cols.intersection(df.columns) != need_cols:
-            msg = (
-                "Need input dataframe to have 'pseudopressure', 'compressibility',"
-                " and 'alpha' columns"
-            )
+        columns = ("Bo", "Bg", "Bw", "mu_o", "mu_g", "mu_w", "Rs", "Rv")
+        pressure = np.asarray(df["pressure"], dtype=float)
+        values = np.column_stack([df[key] for key in columns]).astype(float)
+        if (
+            pressure.size < 2
+            or not np.all(np.isfinite(pressure))
+            or not np.all(np.diff(pressure) > 0)
+        ):
+            msg = "PVT pressures must be finite and strictly increasing"
             raise ValueError(msg)
-        self.df = df
-        x = df["pseudopressure", "So", "Sg", "Sw"]
-        self.alpha = LinearNDInterpolator(x, df["alpha"])
+        if (
+            not np.all(np.isfinite(values))
+            or np.any(values[:, :6] <= 0)
+            or np.any(values[:, 6:] < 0)
+        ):
+            msg = "Expected positive volume factors and viscosities and nonnegative ratios"
+            raise ValueError(msg)
+        self.densities = np.array(
+            [reference_densities[key] for key in ("rho_o0", "rho_g0", "rho_w0")]
+        )
+        if not np.all(np.isfinite(self.densities) & (self.densities > 0)):
+            msg = "Standard densities must be positive and finite"
+            raise ValueError(msg)
+        self.pvt_props = df
+        self.relperm = relperm
+        self.pvt = interp1d(
+            pressure, values, axis=0, bounds_error=False, fill_value=(values[0], values[-1])
+        )
+
+    def components(self, pressure: ndarray, saturation: ndarray) -> tuple[ndarray, ndarray]:
+        r"""Calculate component storage and mobility in each reservoir cell.
+
+        Parameters
+        ----------
+        pressure : ndarray of shape (nx,)
+            Cell pressures in the units of the PVT table.
+        saturation : structured ndarray of shape (nx,)
+            Phase fractions in fields ``So``, ``Sg``, and ``Sw``. The three
+            fractions must sum to one in each cell.
+
+        Returns
+        -------
+        storage : ndarray of shape (nx, 3)
+            Surface volumes per unit pore volume in oil, gas, water order.
+            For example, gas storage is :math:`S_g/B_g + R_s S_o/B_o`.
+        mobility : ndarray of shape (nx, 3)
+            Component mobilities in the same order. Each phase contributes
+            :math:`k_r/(\mu B)` to its own component. The oil phase also
+            carries dissolved gas and the gas phase carries vaporized oil.
+            Absolute permeability and the pressure gradient enter the flux
+            calculation separately.
+        """
+        bo, bg, bw, mu_o, mu_g, mu_w, rs, rv = self.pvt(pressure).T
+        kr = relative_permeabilities(saturation, self.relperm)
+
+        def combine(oil, gas, water):
+            return np.column_stack((oil + rv * gas, gas + rs * oil, water))
+
+        storage = combine(saturation["So"] / bo, saturation["Sg"] / bg, saturation["Sw"] / bw)
+        mobility = combine(
+            kr["kro"] / (mu_o * bo), kr["krg"] / (mu_g * bg), kr["krw"] / (mu_w * bw)
+        )
+        return storage, mobility
 
 
 RelPermParams = namedtuple(
@@ -585,15 +658,17 @@ def relative_permeabilities(
         raise ValueError(msg)
 
     denominator = 1 - params.S_or - params.S_wc - params.S_gc
-    kro = params.k_ro_max * ((saturations["So"] - params.S_or) / denominator) ** params.n_o
-    krw = params.k_rw_max * ((saturations["Sw"] - params.S_wc) / denominator) ** params.n_w
-    krg = params.k_rg_max * ((saturations["Sg"] - params.S_gc) / denominator) ** params.n_g
-    k_rel = np.array(
-        list(zip(kro, krw, krg)),
-        dtype=[(i, np.float64) for i in ("kro", "krw", "krg")],
-    )
-    for i in ("kro", "krw", "krg"):
-        k_rel[i][k_rel[i] < 0] = 0  # negative permeability seems bad
+    if denominator <= 0:
+        msg = "Critical saturations must sum to less than one"
+        raise ValueError(msg)
+
+    def effective(name, residual):
+        return np.clip((saturations[name] - residual) / denominator, 0, 1)
+
+    k_rel = np.empty(len(saturations), dtype=[(i, np.float64) for i in ("kro", "krw", "krg")])
+    k_rel["kro"] = params.k_ro_max * effective("So", params.S_or) ** params.n_o
+    k_rel["krw"] = params.k_rw_max * effective("Sw", params.S_wc) ** params.n_w
+    k_rel["krg"] = params.k_rg_max * effective("Sg", params.S_gc) ** params.n_g
     return k_rel
 
 

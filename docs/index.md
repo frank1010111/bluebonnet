@@ -67,6 +67,8 @@ models.
 fluids.ipynb
 flow.ipynb
 oil_flow.ipynb
+adaptive_flow.ipynb
+opm_validation.ipynb
 forecast.ipynb
 forecast_varying.ipynb
 bayesian_fitting.ipynb

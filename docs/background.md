@@ -93,7 +93,7 @@ m = \int_{p_ref}^p k\left[
 \right] dp'
 $$
 
-## Full three-phase flow (not yet implemented)
+## Full three-phase flow
 
 Next, full three phases. For water, mass conservation looks like
 
@@ -110,7 +110,7 @@ $$
 \begin{equation}
 \frac{\partial}{\partial t} \left[ \frac{\rho_{g,std}}{\rho_{ref}} \phi \left(R_s\frac{S_o}{b_o} + \frac{S_g}{b_g}\right)\right]
 = \frac{\partial}{\partial x}\left[
-    \frac{\rho_{g,std}}{\rho_{ref}} k \left(R_s\frac{k_{ro}}{\mu_o b_o} +\frac{k_{rg}}{\mu_g b_g} \frac{\partial p}{\partial x}\right)\right]
+    \frac{\rho_{g,std}}{\rho_{ref}} k \left(R_s\frac{k_{ro}}{\mu_o b_o} +\frac{k_{rg}}{\mu_g b_g}\right) \frac{\partial p}{\partial x}\right]
 \end{equation}
 $$
 
@@ -120,11 +120,49 @@ $$
 \begin{equation}
 \frac{\partial}{\partial t} \left[ \frac{\rho_{o,std}}{\rho_{ref}} \phi \left(R_v\frac{S_g}{b_g} + \frac{S_o}{b_o}\right)\right]
 = \frac{\partial}{\partial x}\left[
-    \frac{\rho_{o,std}}{\rho_{ref}} k \left(R_v\frac{k_{rg}}{\mu_g b_g} +\frac{k_{ro}}{\mu_o b_o} \frac{\partial p}{\partial x}\right)\right]
+    \frac{\rho_{o,std}}{\rho_{ref}} k \left(R_v\frac{k_{rg}}{\mu_g b_g} +\frac{k_{ro}}{\mu_o b_o}\right) \frac{\partial p}{\partial x}\right]
 \end{equation}
 $$
 
-<!--\label{oil-sat} -->
+### Simulating a producing fracture wing
+
+`MultiPhaseReservoir` solves these three component balances with backward Euler
+time steps on equal-width cells. Each interior face uses the mobility of the
+higher-pressure cell. The fracture is half a cell from the first center and the
+far boundary is closed. The solver uses $S_o=1-S_g-S_w$. Constant standard
+densities cancel from each balance and enter the total mass recovery
+calculation.
+
+For constant permeability and porosity, supply times $kt/(\phi d^2)$ in units
+consistent with viscosity divided by pressure. The first time sets the initial
+state. Fracture pressure can be a scalar or a series sampled at step ends. Use
+production conditions only (no injection).
+
+```python
+import numpy as np
+import pandas as pd
+from bluebonnet.flow import FlowPropertiesMultiPhase, MultiPhaseReservoir, RelPermParams
+
+pvt = pd.read_csv("tests/data/pvt_multiphase_oil.csv")
+pvt["Rs"] /= 5.61458  # convert scf/STB to scf per stock-tank cubic foot
+corey = RelPermParams(2, 2, 2, 0.1, 0.1, 0.05, 1, 1, 1)
+densities = {"rho_o0": 50, "rho_g0": 0.05, "rho_w0": 62}
+fluid = FlowPropertiesMultiPhase(pvt, corey, densities)
+reservoir = MultiPhaseReservoir(20, 1000, 3000, fluid, So_init=0.6, Sw_init=0.2, Sg_init=0.2)
+reservoir.simulate(np.r_[0, np.geomspace(1e-9, 1e-4, 30)])
+gas_at_first_cell = reservoir.saturations["Sg"][:, 0]
+recovery = reservoir.recovery_factor()
+```
+
+Supply increasing `pressure` and columns `Bo`, `Bg`, `Bw`, `mu_o`, `mu_g`,
+`mu_w`, `Rs`, and `Rv` in consistent units. Solution ratios depend only on
+pressure. The model does not switch to undersaturated PVT when a phase
+disappears. If the solver cannot find a physical state, check that the PVT model
+applies and try smaller time steps. The arrays `pressure` and `saturations` have
+dimensions (time, cell). The columns of `inventory` give surface volumes of oil,
+gas and water per total pore volume.
+
+### Saturation path approximations
 
 The saturation path gets quite complicated.
 [Walsh and Lake (2003)](https://www.elsevier.com/books/a-generalized-approach-to-primary-hydrocarbon-recovery-of-petroleum-exploration-and-production/walsh/978-0-444-50683-2)

@@ -12,9 +12,9 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 from numpy import ndarray
-from scipy import integrate, interpolate, sparse
+from scipy import integrate, interpolate, optimize, sparse
 
-from bluebonnet.flow.flowproperties import FlowProperties
+from bluebonnet.flow.flowproperties import FlowProperties, FlowPropertiesMultiPhase
 
 _ATOL = 1e-12
 
@@ -242,113 +242,339 @@ class TwoPhaseReservoir(SinglePhaseReservoir):
 
 
 @dataclass
-class MultiPhaseReservoir(SinglePhaseReservoir):
-    """Reservoir with three phases: oil, gas, and water all flowing.
+class MultiPhaseReservoir(IdealReservoir):
+    r"""Reservoir with three flowing phases and a producing fracture.
+
+    A one-dimensional grid extends from the fracture at :math:`x=0` to
+    a closed boundary at :math:`x=1`. Each cell starts at the same pressure
+    and phase saturations. The solver advances pressure, gas saturation,
+    and water saturation together. Oil fills the remaining pore space.
 
     Parameters
     ----------
     nx : int
-        number of spatial nodes
-    pressure_fracface : float | NDArray
-        drawdown pressure at x=0 (psi)
+        Number of finite-volume cells between the fracture and the closed end.
+    pressure_fracface : float or ndarray
+        Pressure at the fracture face, in the units of the PVT table.
+        Supply a constant or one value per requested simulation time.
+        Production requires a fracture pressure at or below the initial
+        reservoir pressure and no flow from the fracture into the reservoir.
     pressure_initial : float
-        reservoir pressure before production (psi)
-    fluid : FlowProperties
-        reservoir fluid PVT/flow properties
-    So_init : float
-        oil saturation at the beginning
-    Sw_init : float
-        water saturation
-    Sg_init : float
-        gas saturation
+        Reservoir pressure before production. Both this pressure and the
+        fracture pressures must lie within the PVT table.
+    fluid : FlowPropertiesMultiPhase
+        PVT data, relative permeability parameters, and standard densities
+        required by :meth:`simulate`.
+    So_init : float, optional
+        Initial oil saturation. Defaults to 1.
+    Sw_init : float, optional
+        Initial water saturation. Defaults to 0.
+    Sg_init : float, optional
+        Initial free gas saturation. Defaults to 0. All three initial
+        saturations must be nonnegative and sum to one.
+
+    Attributes
+    ----------
+    time : ndarray of shape (nt,)
+        Requested output times for the most recent simulation.
+    edges : ndarray of shape (nx + 1,)
+        Cell faces as fractions of the fracture-to-boundary distance.
+    pressure : ndarray of shape (nt, nx)
+        Cell pressures, ordered from the fracture to the closed end.
+    saturations : structured ndarray of shape (nt, nx)
+        Oil, free gas, and water fractions in fields ``So``, ``Sg``, and ``Sw``.
+    inventory : ndarray of shape (nt, 3)
+        Surface volumes of oil, gas, and water per total pore volume,
+        averaged over the grid with weights proportional to cell width.
+    step_sizes : ndarray
+        Lengths of accepted internal steps, including both half steps
+        for each accepted adaptive trial.
+    recovery : ndarray of shape (nt,)
+        Fraction of initial total mass produced at each output time.
     """
 
+    fluid: FlowPropertiesMultiPhase | None = None
     So_init: float = 1.0
     """Initial oil saturation."""
     Sw_init: float = 0.0
     """Initial water saturation."""
     Sg_init: float = 0.0
-    """Initial gas saturation."""
+    """Initial free gas saturation."""
 
-    def simulate(self, time: ndarray):
-        """Calculate simulation pressure over time.
+    def simulate(
+        self, time: ndarray, *, edges: ndarray | None = None, adaptive_tol: float | None = None
+    ):
+        r"""Solve the oil, gas, and water balances with backward Euler steps.
 
         Parameters
         ----------
-        time : ndarray
-            times to solve for pressure
-        """
-        raise NotImplementedError  # TODO: saturation changes
+        time : ndarray of shape (nt,)
+            Finite, strictly increasing output times scaled as
+            :math:`kt/(\phi d^2)`, where :math:`k` is absolute permeability,
+            :math:`\phi` is porosity, and :math:`d` is the distance from the
+            fracture to the closed boundary. Use units consistent with
+            viscosity divided by pressure. The first time denotes the
+            initial state. For a pressure schedule, interval ``i-1`` to ``i``
+            uses ``pressure_fracface[i]`` throughout.
+        edges : ndarray of shape (nx + 1,), optional
+            Strictly increasing cell faces from 0 to 1. The default grid is
+            uniform. Squaring uniform edges concentrates cells near the
+            fracture, where pressure changes fastest at early times.
+        adaptive_tol : float, optional
+            Positive tolerance for the largest local difference between one
+            full step and two half steps. Saturation differences are absolute.
+            Pressure differences are divided by the maximum scheduled
+            drawdown, or by one pressure unit at zero drawdown. By default
+            the solver takes one step per output interval.
 
-        x = np.linspace(0, 1, self.nx)
-        dx_squared = (x[1] - x[0]) ** 2
-        pseudopressure = np.empty((len(time), self.nx))
-        pseudopressure[0, :] = 1
-        pseudopressure[0, 0] = 0
-        sat_names = ("So", "Sg", "Sw")
-        saturations = np.empty(
-            (len(time), self.nx),
-            dtype=[(s, np.float64) for s in sat_names],
-        )
-        for i in range(time.shape[0] - 1):
-            b = pseudopressure[i]
-            sat = saturations[i]
-            dt = time[i + 1] - time[i]
-            mesh_ratio = dt / dx_squared
-            alpha_scaled = self.alpha_scaled(b, sat)
-            kt_h2 = mesh_ratio * alpha_scaled
-            a_matrix = _build_matrix(kt_h2)
-            pseudopressure[i + 1], _info = sparse.linalg.bicgstab(a_matrix, b, atol=_ATOL)
-            saturations[i + 1] = self._step_saturation(sat, b, pseudopressure[i + 1])
+        Raises
+        ------
+        TypeError
+            The reservoir lacks a :class:`FlowPropertiesMultiPhase` fluid.
+        ValueError
+            The grid, times, pressures, initial saturations, or tolerance
+            are invalid.
+        RuntimeError
+            A fixed step fails to produce a physical solution, or adaptive
+            retries cannot advance the solution within tolerance.
+
+        Notes
+        -----
+        Each interior face uses the mobility of the higher-pressure cell.
+        The fracture is half a cell width from the first center. Adaptive
+        trials retry with shorter steps after a nonlinear failure or excessive
+        local error. Only the requested output states are stored.
+
+        Examples
+        --------
+        Resolve the early pressure front in a synthetic three-phase fluid
+        and extract gas saturation in the first cell.
+
+        >>> from bluebonnet.flow import RelPermParams
+        >>> pvt = {
+        ...     "pressure": [1, 2], "Bo": [1.1, 1], "Bg": [1, 0.5],
+        ...     "Bw": [1.02, 1], "Rs": [0.1, 0.3], "Rv": [0.04, 0.02],
+        ...     "mu_o": [2, 2], "mu_g": [0.5, 0.5], "mu_w": [1, 1],
+        ... }
+        >>> corey = RelPermParams(1, 1, 1, 0, 0, 0, 1, 1, 1)
+        >>> densities = {"rho_o0": 8, "rho_g0": 1, "rho_w0": 10}
+        >>> fluid = FlowPropertiesMultiPhase(pvt, corey, densities)
+        >>> reservoir = MultiPhaseReservoir(
+        ...     5, 1, 2, fluid, So_init=0.6, Sg_init=0.2, Sw_init=0.2
+        ... )
+        >>> times = np.array([0, 0.001, 0.01, 0.1])
+        >>> edges = np.linspace(0, 1, reservoir.nx + 1) ** 2
+        >>> reservoir.simulate(times, edges=edges, adaptive_tol=1e-3)
+        >>> gas_near_fracture = reservoir.saturations["Sg"][:, 0]
+        """
+        time = np.asarray(time, dtype=float)
+        if (
+            time.ndim != 1
+            or not time.size
+            or not np.all(np.isfinite(time))
+            or np.any(np.diff(time) <= 0)
+            or self.nx < 1
+        ):
+            msg = "Require positive nx and finite, strictly increasing times"
+            raise ValueError(msg)
+        if not isinstance(self.fluid, FlowPropertiesMultiPhase):
+            msg = "Three-phase simulation requires FlowPropertiesMultiPhase"
+            raise TypeError(msg)
+        face = np.broadcast_to(self.pressure_fracface, time.shape)
+        low, high = self.fluid.pvt.x[[0, -1]]
+        if not (
+            low <= self.pressure_initial <= high
+            and np.all((face >= low) & (face <= self.pressure_initial))
+        ):
+            msg = "Pressures must be in the PVT range with fracture pressure <= initial"
+            raise ValueError(msg)
+        initial = (self.So_init, self.Sg_init, self.Sw_init)
+        if min(initial) < 0 or not np.isclose(sum(initial), 1, rtol=0, atol=1e-12):
+            msg = "Initial saturations must be nonnegative and sum to one"
+            raise ValueError(msg)
+
+        if edges is None:
+            edges = np.linspace(0, 1, self.nx + 1)
+        edges = np.asarray(edges, dtype=float)
+        if (
+            edges.shape != (self.nx + 1,)
+            or edges[0] != 0
+            or edges[-1] != 1
+            or not np.all(np.diff(edges) > 0)
+        ):
+            msg = "Expected nx+1 strictly increasing edges from 0 to 1"
+            raise ValueError(msg)
+        if adaptive_tol is not None and not (np.isfinite(adaptive_tol) and adaptive_tol > 0):
+            msg = "adaptive_tol must be positive and finite"
+            raise ValueError(msg)
+        widths = np.diff(edges)
+        sizes = []
+        next_dt = np.inf
+        drawdown = self.pressure_initial - face.min() or 1.0
+
+        pressure = np.full((time.size, self.nx), self.pressure_initial, dtype=float)
+        sat = np.empty(pressure.shape, dtype=[(name, float) for name in ("So", "Sg", "Sw")])
+        sat[0] = initial
+        inventory = np.empty((time.size, 3))
+        storage, _ = self.fluid.components(pressure[0], sat[0])
+        inventory[0] = widths @ storage
+        for i, interval in enumerate(np.diff(time), 1):
+            state = pressure[i - 1], sat[i - 1], storage
+            if adaptive_tol is None:
+                state = self._step(*state, face[i], interval, widths)
+                sizes.append(interval)
+            else:
+                remaining = interval
+                while remaining > 0:
+                    dt = min(next_dt, remaining)
+                    state, accepted_dt, next_dt = self._adaptive_step(
+                        state, face[i], dt, widths, drawdown, adaptive_tol
+                    )
+                    if remaining - accepted_dt == remaining:
+                        msg = "Adaptive time step is too small to advance the solution"
+                        raise RuntimeError(msg)
+                    sizes.extend((accepted_dt / 2, accepted_dt / 2))
+                    remaining -= accepted_dt
+            pressure[i], sat[i], storage = state
+            inventory[i] = widths @ storage
+
+        self.edges = edges.copy()
+        self.step_sizes = np.asarray(sizes)
         self.time = time
-        self.pseudopressure = pseudopressure
+        self.pressure = pressure
+        self.saturations = sat
+        self.inventory = inventory
+        mass = inventory @ self.fluid.densities
+        self.recovery = 1 - mass / mass[0]
 
-    def alpha_scaled(
-        self,
-        pseudopressure: ndarray,
-        saturation: ndarray,
-    ) -> ndarray:
+    def _adaptive_step(self, state, face, dt, widths, drawdown, tol):
+        """Advance a trial interval using step doubling.
+
+        Each trial starts from the same pressure, saturations, and component
+        storage. A failed nonlinear solve halves the trial interval. Otherwise,
+        the local error estimate determines the next trial size.
+
+        Returns
+        -------
+        state : tuple of ndarray
+            Pressure, saturations, and storage after the two accepted half steps.
+        dt : float
+            Total scaled time covered by the accepted pair.
+        next_dt : float
+            Suggested trial length before clipping to the next output time.
         """
-        Calculate scaled diffusivity given pseudopressure and saturations.
+        for _ in range(30):
+            try:
+                coarse = self._step(*state, face, dt, widths)
+                mid = self._step(*state, face, dt / 2, widths)
+                fine = self._step(*mid, face, dt / 2, widths)
+            except RuntimeError:
+                dt *= 0.5
+                continue
+            error = np.max(np.abs(coarse[0] - fine[0])) / drawdown
+            for name in fine[1].dtype.names:
+                error = max(error, np.max(np.abs(coarse[1][name] - fine[1][name])))
+            # Backward Euler local truncation error scales as dt squared.
+            factor = 2.0 if error == 0 else np.clip(0.9 * np.sqrt(tol / error), 0.2, 2.0)
+            if error <= tol:
+                return fine, dt, dt * factor
+            dt *= factor
+        msg = f"Adaptive solver exhausted retries at dt={dt:g}"
+        raise RuntimeError(msg)
+
+    def _step(self, pressure, saturation, previous, face, dt, widths):
+        """Advance all component balances by one implicit time step.
 
         Parameters
         ----------
-        pseudopressure : ndarray
-            scaled pseudopressure
-        saturation : ndarray
-            record array with So, Sg, Sw records
+        pressure, saturation : ndarray
+            Cell pressures and structured phase fractions at the start of the step.
+        previous : ndarray of shape (nx, 3)
+            Oil, gas, and water storage per unit pore volume in each cell.
+        face : float
+            Fracture pressure held constant during this step.
+        dt : float
+            Scaled time increment.
+        widths : ndarray of shape (nx,)
+            Cell widths as fractions of the total flow distance.
 
         Returns
         -------
-        alpha : ndarray
-            scaled diffusivity
+        tuple of ndarray
+            Updated cell pressures, phase fractions, and component storage.
+
+        Raises
+        ------
+        RuntimeError
+            The component residual is too large or the resulting pressure
+            or saturation lies outside its physical bounds.
         """
-        alpha = self.fluid.alpha
-        s = saturation
-        return alpha(pseudopressure, s["So"], s["Sg"], s["Sw"]) / alpha(1)
+        scale = self.fluid.pvt.x[-1] - self.fluid.pvt.x[0]
+        # Negative pressure keeps forward Jacobian probes inside the upper PVT bound.
+        guess = np.column_stack((-pressure / scale, saturation["Sg"], saturation["Sw"]))
+        sat = np.empty_like(saturation)
+        weights = np.maximum(previous.max(axis=0), 1)
 
-    def _step_saturation(
-        self,
-        saturation: ndarray,  # noqa: ARG002
-        ppressure_old: ndarray,  # noqa: ARG002
-        ppressure_new: ndarray,  # noqa: ARG002
-    ) -> ndarray:
-        """Calculate new saturation.
+        distances = (widths[:-1] + widths[1:]) / 2
 
-        Args
-        ----
-        saturation : ndarray
-            old saturation
-        ppressure_old : ndarray
-            old pressure
-        ppressure_new : ndarray
-            new pressure
+        def residual(state):
+            p, sg, sw = state.reshape(-1, 3).T
+            p = -p * scale
+            sat["So"], sat["Sg"], sat["Sw"] = 1 - sg - sw, sg, sw
+            storage, mobility = self.fluid.components(p, sat)
+            # Positive flux points toward the fracture, half a cell from center.
+            flux = np.zeros((self.nx + 1, 3))
+            flux[0] = 2 * (p[0] - face) * mobility[0] / widths[0]
+            dp = (np.diff(p) / distances)[:, None]
+            flux[1:-1] = dp * np.where(dp >= 0, mobility[1:], mobility[:-1])
+            balance = storage - previous - dt * np.diff(flux, axis=0) / widths[:, None]
+            return (balance / weights).ravel()
+
+        # Each equation depends only on three variables in each neighboring cell.
+        result = optimize.root(residual, guess.ravel(), options={"band": (5, 5), "xtol": 1e-13})
+        error = np.max(np.abs(residual(result.x)))
+        p = -result.x[::3] * scale
+        if (
+            not error < 1e-9
+            or min(sat[name].min() for name in sat.dtype.names) < -1e-12
+            or p.min() < face - 1e-10 * scale
+            or p.max() > self.pressure_initial + 1e-10 * scale
+        ):
+            msg = f"No physical three-phase solution for dt={dt} (residual {error:g})"
+            raise RuntimeError(msg)
+        for name in sat.dtype.names:
+            sat[name] = np.maximum(sat[name], 0)
+        storage, _ = self.fluid.components(p, sat)
+        return p, sat, storage
+
+    def recovery_factor(self, time: ndarray | None = None, density=False) -> ndarray:  # noqa: ARG002
+        """Calculate cumulative recovery from the change in component inventories.
+
+        Parameters
+        ----------
+        time : ndarray, optional
+            Scaled times at which to return recovery. Values between output
+            times are linearly interpolated. Values outside the simulation
+            interval use the nearest endpoint. Defaults to all output times.
+        density : bool, optional
+            Accepted for compatibility with the other reservoir classes.
+            Three-phase recovery always uses standard component densities.
 
         Returns
         -------
-        new saturation: ndarray
+        ndarray
+            Total mass produced divided by initial mass, including oil
+            and gas transported in solution.
+
+        Raises
+        ------
+        RuntimeError
+            No simulation has been run.
         """
-        return NotImplementedError
+        if not hasattr(self, "recovery"):
+            msg = "Need to run simulate before calculating recovery factor"
+            raise RuntimeError(msg)
+        return self.recovery if time is None else np.interp(time, self.time, self.recovery)
 
 
 def _build_matrix(kt_h2: ndarray) -> sparse.spmatrix:
