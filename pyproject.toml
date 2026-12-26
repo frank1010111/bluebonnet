@@ -35,6 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+bayesian = ["pymc>=5,<6"]
 dev = ["pre-commit >=2.19", "jupyter >=1.0.0"]
 docs = [
   "furo",
@@ -80,7 +81,6 @@ xfail_strict = true
 addopts = [
   "-ra",
   "--cov=bluebonnet",
-  "--cov-append",
   "--cov-report=xml",
   "--cov-config=pyproject.toml",
   "--mpl",

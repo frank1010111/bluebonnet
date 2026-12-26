@@ -12,6 +12,7 @@ from importlib.metadata import version
 
 __version__ = version("bluebonnet")
 
+from bluebonnet.forecast.bayesian import BayesianForecasterOnePhase
 from bluebonnet.forecast.forecast import Bounds, ForecasterOnePhase
 from bluebonnet.forecast.forecast_pressure import (
     fit_production_pressure,
@@ -19,6 +20,7 @@ from bluebonnet.forecast.forecast_pressure import (
 )
 
 __all__ = [
+    "BayesianForecasterOnePhase",
     "Bounds",
     "ForecasterOnePhase",
     "fit_production_pressure",
