@@ -35,7 +35,17 @@ def tests(session: nox.Session) -> None:
 @nox.session
 def bayesian(session: nox.Session) -> None:
     """Run Bayesian integration tests with PyMC."""
-    session.install(".[test,bayesian]")
+    session.run_install(
+        "uv",
+        "sync",
+        "--active",
+        "--locked",
+        "--extra",
+        "test",
+        "--extra",
+        "bayesian",
+        external=True,
+    )
     session.run("pytest", "tests/forecast/test_bayesian.py", *session.posargs)
 
 
